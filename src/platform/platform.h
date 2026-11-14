@@ -299,7 +299,8 @@ u32             platform_audio_write(Platform_Audio *a, const f32 *frames, u32 f
 u32             platform_audio_delay(Platform_Audio *a);
 /* Discard queued audio immediately (seek / skip) and get ready to write again. */
 void            platform_audio_drop(Platform_Audio *a);
-/* Block until queued audio has played out (pause after a fade). */
+/* Block until queued audio has played out (pause after a fade). Bounded: a
+   sink that stops consuming is reset instead of blocking forever. */
 void            platform_audio_drain(Platform_Audio *a);
 u32             platform_audio_rate(Platform_Audio *a);
 u32             platform_audio_channels(Platform_Audio *a);
