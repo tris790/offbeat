@@ -102,6 +102,19 @@ Core_String core_str_suffix(Core_String s, u64 byte_off) {
     return (Core_String){ .str = s.str ? s.str + byte_off : 0, .len = s.len - byte_off };
 }
 
+u64 core_str_find(Core_String s, Core_String needle, u64 from) {
+    if (from > s.len || needle.len > s.len - from) return s.len;
+    if (!needle.len) return from;
+    u64 last = s.len - needle.len;
+    for (u64 i = from; i <= last; i++) {
+        const u8 *hit = memchr(s.str + i, needle.str[0], (size_t)(last - i + 1));
+        if (!hit) break;
+        i = (u64)(hit - s.str);
+        if (!memcmp(hit, needle.str, (size_t)needle.len)) return i;
+    }
+    return s.len;
+}
+
 u8 core_ascii_lower(u8 c) { return c >= 'A' && c <= 'Z' ? (u8)(c + 32) : c; }
 b32 core_ascii_space(u8 c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 

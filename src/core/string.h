@@ -54,6 +54,9 @@ b32 core_cstr_starts_ascii_ci(const char *s, const char *prefix);
 b32 core_cstr_ends_ascii_ci(const char *s, const char *suffix);
 Core_String core_str_trim_ascii(Core_String s);
 u64 core_str_count_codepoints(Core_String s); /* number of UTF-8 codepoints */
+/* Byte offset of the first `needle` at or after `from`; s.len when absent
+   (an empty needle matches at `from`). */
+u64 core_str_find(Core_String s, Core_String needle, u64 from);
 
 /* ---- slicing (returns views into the same backing memory) ---- */
 

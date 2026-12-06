@@ -426,6 +426,131 @@ b32 dl_parse_result_line(const char *line, Dl_Result *out) {
     return true;
 }
 
+/* ---- YouTube Music's own API (JSON), just the few fields we need ---- */
+
+static u32 game_dl_hex4(Core_String s, u64 at) {
+    if (at + 4 > s.len) return 0xFFFFFFFFu;
+    u32 v = 0;
+    for (u64 i = at; i < at + 4; i++) {
+        u8 c = s.str[i];
+        u32 h = c >= '0' && c <= '9' ? (u32)(c - '0') : c >= 'a' && c <= 'f' ? (u32)(c - 'a' + 10) : c >= 'A' && c <= 'F' ? (u32)(c - 'A' + 10) : 16;
+        if (h == 16) return 0xFFFFFFFFu;
+        v = v * 16 + h;
+    }
+    return v;
+}
+
+/* The JSON string whose text starts at `at` (just past the opening quote),
+   unescaped into `out`; stops at whole UTF-8 sequences when `out` is full. */
+static void game_dl_json_text(Core_String s, u64 at, char *out, u32 cap) {
+    u32 w = 0;
+    for (u64 i = at; i < s.len && s.str[i] != '"';) {
+        u8 buf[4];
+        u32 n = 1;
+        u8 c = s.str[i++];
+        if (c == '\\' && i < s.len) {
+            u8 e = s.str[i++];
+            if (e == 'u') {
+                u32 cp = game_dl_hex4(s, i);
+                if (cp == 0xFFFFFFFFu) break;
+                i += 4;
+                if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < s.len && s.str[i] == '\\' && s.str[i + 1] == 'u') {
+                    u32 lo = game_dl_hex4(s, i + 2);
+                    if (lo >= 0xDC00 && lo < 0xE000) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); i += 6; }
+                }
+                if (cp >= 0xD800 && cp < 0xE000) cp = 0xFFFD;
+                if (cp < 0x20) cp = ' ';
+                n = core_utf8_encode(buf, cp);
+            } else {
+                buf[0] = e == 'n' || e == 't' || e == 'r' || e == 'b' || e == 'f' ? ' ' : e;
+            }
+        } else if (c >= 0xC0) { /* copy a whole sequence so a full buffer never splits one */
+            n = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+            if (i - 1 + n > s.len) break;
+            memcpy(buf, s.str + i - 1, n);
+            i += n - 1;
+        } else {
+            buf[0] = c;
+        }
+        if (w + n >= cap) break;
+        memcpy(out + w, buf, n);
+        w += n;
+    }
+    out[w] = 0;
+}
+
+/* A channel/playlist id starting at `at`: [A-Za-z0-9_-] up to the closing
+   quote. Returns false when it is empty, malformed or does not fit. */
+static b32 game_dl_json_id(Core_String s, u64 at, char *out, u32 cap) {
+    u32 w = 0;
+    for (u64 i = at; i < s.len; i++) {
+        u8 c = s.str[i];
+        if (c == '"') { out[w] = 0; return w > 0; }
+        if (!isalnum(c) && c != '_' && c != '-') break;
+        if (w + 1 >= cap) break;
+        out[w++] = (char)c;
+    }
+    out[0] = 0;
+    return false;
+}
+
+void game_dl_json_escape(const char *s, char *out, u32 cap) {
+    static const char hex[] = "0123456789abcdef";
+    u32 w = 0;
+    for (const u8 *p = (const u8 *)s; *p; p++) {
+        u32 n = *p == '"' || *p == '\\' ? 2 : *p < 0x20 ? 6 : 1;
+        if (*p >= 0xC0) { /* keep UTF-8 sequences whole */
+            u32 len = *p >= 0xF0 ? 4 : *p >= 0xE0 ? 3 : 2;
+            if (w + len >= cap) break;
+            u32 k = 0;
+            while (k < len && p[k]) { out[w++] = (char)p[k]; k++; }
+            p += k - 1;
+            continue;
+        }
+        if (w + n >= cap) break;
+        if (n == 2) { out[w++] = '\\'; out[w++] = (char)*p; }
+        else if (n == 6) { memcpy(out + w, "\\u00", 4); out[w + 4] = hex[*p >> 4]; out[w + 5] = hex[*p & 15]; w += 6; }
+        else out[w++] = (char)*p;
+    }
+    out[w] = 0;
+}
+
+b32 game_dl_parse_artist_search(Core_String json, const char *query, char *channel, u32 cap) {
+    Core_String item = core_str_lit("\"musicResponsiveListItemRenderer\":");
+    char want[DL_TEXT];
+    dl_artist_key(query, want, sizeof(want));
+    b32 have = false;
+    channel[0] = 0;
+    for (u64 at = core_str_find(json, item, 0); at < json.len;) {
+        u64 next = core_str_find(json, item, at + item.len);
+        Core_String seg = core_str_substr(json, at, next - at);
+        u64 b = core_str_find(seg, core_str_lit("\"browseId\":\"UC"), 0);
+        u64 t = core_str_find(seg, core_str_lit("\"text\":\""), core_str_find(seg, core_str_lit("\"flexColumns\""), 0));
+        char id[64], name[DL_TEXT], key[DL_TEXT];
+        if (b < seg.len && t < seg.len && game_dl_json_id(seg, b + 12, id, sizeof(id))) {
+            game_dl_json_text(seg, t + 8, name, sizeof(name));
+            dl_artist_key(name, key, sizeof(key));
+            b32 exact = key[0] && !strcmp(key, want);
+            if (name[0] && (exact || !have) && strlen(id) < cap) {
+                core_cstr_copy(channel, cap, id);
+                have = true;
+                if (exact) return true;
+            }
+        }
+        at = next;
+    }
+    return have;
+}
+
+b32 game_dl_parse_top_songs(Core_String json, char *list, u32 cap) {
+    u64 shelf = core_str_find(json, core_str_lit("\"musicShelfRenderer\":"), 0);
+    if (shelf >= json.len) return false;
+    u64 end = core_str_find(json, core_str_lit("\"musicCarouselShelfRenderer\":"), shelf);
+    Core_String head = core_str_prefix(json, end);
+    u64 v = core_str_find(head, core_str_lit("\"browseId\":\"VL"), shelf);
+    return v < head.len && game_dl_json_id(head, v + 14, list, cap);
+}
+
 b32 dl_parse_enrich_line(const char *line, Dl_Result *out) {
     if (strncmp(line, "OBE" US, 4) != 0) return false;
     char buf[1024];
@@ -574,6 +699,8 @@ struct Downloads {
 
     char state_path[1024], work_dir[1024], dest_dir[1024], music_dir[1024];
     char ffmpeg_path[512];
+    char curl_path[512];  /* optional: finds an artist's own "Top songs" list */
+    b32  has_curl;
     Dl_Tools tools;
     u32  parallel;
     b32  quit, paused;
@@ -675,6 +802,9 @@ static void probe_tools(Downloads *d) {
     core_cstr_copy(d->tools.ytdlp_path, sizeof(d->tools.ytdlp_path), d->tools.ytdlp ? tmp : "yt-dlp");
     d->tools.ffmpeg = find_tool(f ? f : "ffmpeg", tmp, sizeof(tmp));
     core_cstr_copy(d->ffmpeg_path, sizeof(d->ffmpeg_path), d->tools.ffmpeg ? tmp : "ffmpeg");
+    const char *c = platform_env("OFFBEAT_CURL");
+    d->has_curl = find_tool(c ? c : "curl", tmp, sizeof(tmp));
+    core_cstr_copy(d->curl_path, sizeof(d->curl_path), d->has_curl ? tmp : "curl");
 }
 
 static u32 active_count(Downloads *d) {
@@ -1420,6 +1550,87 @@ static void enrich_music(Downloads *d, u32 gen) {
     platform_mutex_unlock(&d->mu);
 }
 
+/* POSTs `body` to a YouTube Music API endpoint with curl, into `out_path`.
+   False on any failure, or when a newer search took over. */
+static b32 game_dl_music_api(Downloads *d, u32 gen, const char *curl, const char *endpoint, const char *body,
+                             const char *out_path) {
+    char url[256];
+    snprintf(url, sizeof(url), "https://music.youtube.com/youtubei/v1/%s?prettyPrint=false", endpoint);
+    platform_file_remove(out_path);
+    const char *argv[] = {
+        curl, "-sf", "--max-time", "15", "-H", "Content-Type: application/json", "-H", "Origin: https://music.youtube.com",
+        "--data-binary", body, "-o", out_path, url, 0,
+    };
+    Platform_Process *p = platform_process_spawn(argv);
+    if (!p) return false;
+    platform_mutex_lock(&d->mu);
+    d->search_proc = p;
+    if (d->quit || d->sinfo.generation != gen) platform_process_kill(p);
+    platform_mutex_unlock(&d->mu);
+    char line[256];
+    while (platform_process_read_line(p, line, sizeof(line), 0.25) != -1) {}
+    platform_mutex_lock(&d->mu);
+    d->search_proc = 0;
+    b32 current = !d->quit && d->sinfo.generation == gen;
+    platform_mutex_unlock(&d->mu);
+    return platform_process_finish(p) == 0 && current;
+}
+
+static b32 game_dl_read_json(Core_Arena *a, const char *path, Core_String *out) {
+    Platform_FileInfo fi = platform_file_info(path);
+    if (!fi.exists || !fi.size || fi.size > CORE_MB(8)) return false;
+    *out = platform_file_read_all(a, path);
+    return out->len > 0;
+}
+
+/* The artist's own "Top songs" playlist on YouTube Music (most played first,
+   each song with its real artist), instead of every song whose title merely
+   contains the name. Needs curl; false when anything is missing. */
+static b32 game_dl_artist_top_list(Downloads *d, u32 gen, const char *query, char *list, u32 cap) {
+    char curl[512];
+    platform_mutex_lock(&d->mu);
+    b32 have = d->has_curl;
+    core_cstr_copy(curl, sizeof(curl), d->curl_path);
+    platform_mutex_unlock(&d->mu);
+    if (!have || !platform_make_dirs(d->work_dir)) return false;
+
+    static const char client[] = "{\"context\":{\"client\":{\"clientName\":\"WEB_REMIX\",\"clientVersion\":\"1.20241127.01.00\",\"hl\":\"en\"}},";
+    char path[1100], q[1600], body[2048], channel[64];
+    snprintf(path, sizeof(path), "%s/.artist.json", d->work_dir);
+    game_dl_json_escape(query, q, sizeof(q));
+    snprintf(body, sizeof(body), "%s\"query\":\"%s\",\"params\":\"EgWKAQIgAWoKEAoQAxAEEAkQBQ%%3D%%3D\"}", client, q);
+
+    Core_Arena a;
+    if (!core_arena_init(&a, CORE_MB(16))) return false;
+    Core_String js;
+    b32 found = false;
+    if (game_dl_music_api(d, gen, curl, "search", body, path) && game_dl_read_json(&a, path, &js) &&
+        game_dl_parse_artist_search(js, query, channel, sizeof(channel))) {
+        core_arena_reset(&a);
+        snprintf(body, sizeof(body), "%s\"browseId\":\"%s\"}", client, channel);
+        found = game_dl_music_api(d, gen, curl, "browse", body, path) && game_dl_read_json(&a, path, &js) &&
+                game_dl_parse_top_songs(js, list, cap);
+    }
+    platform_file_remove(path);
+    core_arena_release(&a);
+    return found;
+}
+
+/* Playlist entries name their artist's channel ("Justice", "Gaspard Augé - Topic"). */
+static void game_dl_artists_from_channels(Downloads *d, u32 gen) {
+    platform_mutex_lock(&d->mu);
+    if (d->sinfo.generation == gen) {
+        for (u32 i = 0; i < d->sinfo.count; i++) {
+            Dl_Result *r = &d->results[i];
+            if (r->artist[0] || !r->channel[0]) continue;
+            char c[DL_TEXT];
+            dl_clean_channel(r->channel, c, sizeof(c));
+            dl_primary_artist(c, r->artist, sizeof(r->artist));
+        }
+    }
+    platform_mutex_unlock(&d->mu);
+}
+
 static void search_main(void *arg) {
     Downloads *d = arg;
     platform_thread_set_background();
@@ -1436,15 +1647,28 @@ static void search_main(void *arg) {
         u32 found = 0;
         char target[1024];
         if (kind == DL_QUERY_ARTIST) {
-            /* YouTube Music's "Songs" filter: clean titles of actual songs, most popular first */
-            char q[768];
-            url_encode(query, q, sizeof(q));
-            snprintf(target, sizeof(target),
-                     "https://music.youtube.com/search?q=%s&sp=EgWKAQIIAWoKEAoQAxAEEAkQBQ%%3D%%3D", q);
-            found = search_run(d, gen, target, 200, 100, true, true, err, sizeof(err));
+            /* the artist's own "Top songs" list: only their songs, most played first */
+            char list[128];
+            if (game_dl_artist_top_list(d, gen, query, list, sizeof(list))) {
+                snprintf(target, sizeof(target), "https://www.youtube.com/playlist?list=%s", list);
+                found = search_run(d, gen, target, 200, 100, true, true, err, sizeof(err));
+                if (found) game_dl_artists_from_channels(d, gen);
+            }
             platform_mutex_lock(&d->mu);
             b32 current = !d->quit && d->sinfo.generation == gen;
             platform_mutex_unlock(&d->mu);
+            if (!found && current) {
+                /* no curl, or no such artist page: YouTube Music's "Songs" filter (titles that match, too) */
+                char q[768];
+                url_encode(query, q, sizeof(q));
+                snprintf(target, sizeof(target),
+                         "https://music.youtube.com/search?q=%s&sp=EgWKAQIIAWoKEAoQAxAEEAkQBQ%%3D%%3D", q);
+                err[0] = 0;
+                found = search_run(d, gen, target, 200, 100, true, true, err, sizeof(err));
+                platform_mutex_lock(&d->mu);
+                current = !d->quit && d->sinfo.generation == gen;
+                platform_mutex_unlock(&d->mu);
+            }
             if (!found && current) { /* the filter link may have changed: fall back to a plain search */
                 snprintf(target, sizeof(target), "ytsearch60:%s topic", query);
                 err[0] = 0;
@@ -1721,8 +1945,8 @@ u32 downloads_enqueue(Downloads *d, const Dl_Result *results, u32 count, const c
             continue;
         }
         char artist[DL_TEXT], title[DL_TEXT];
-        if (artist_hint && artist_hint[0]) dl_primary_artist(artist_hint, artist, sizeof(artist));
-        else if (r->artist[0]) core_cstr_copy(artist, sizeof(artist), r->artist);
+        if (r->artist[0]) core_cstr_copy(artist, sizeof(artist), r->artist);
+        else if (artist_hint && artist_hint[0]) dl_primary_artist(artist_hint, artist, sizeof(artist));
         else dl_clean_channel(r->channel, artist, sizeof(artist));
         dl_clean_title(r->title, artist, title, sizeof(title));
         if (song_in_queue(d, artist, title)) continue; /* "Hypnotize" and "Hypnotize (2007 Remaster)" */

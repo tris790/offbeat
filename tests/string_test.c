@@ -75,6 +75,11 @@ static void check_arena(void) {
     memset(long_text, 'a', 1500); long_text[1500] = 0;
     Core_String formatted = core_str_fmt(&arena, "%s!", long_text);
     CHECK(formatted.len == 1501 && formatted.str[1500] == '!' && formatted.str[1501] == 0);
+    Core_String hay = core_str_lit("abcabcab");
+    CHECK(core_str_find(hay, core_str_lit("cab"), 0) == 2 && core_str_find(hay, core_str_lit("cab"), 3) == 5);
+    CHECK(core_str_find(hay, core_str_lit("cabc"), 3) == hay.len && core_str_find(hay, core_str_lit("x"), 0) == hay.len);
+    CHECK(core_str_find(hay, core_str_lit("ab"), 7) == hay.len && core_str_find(hay, core_str_lit(""), 4) == 4);
+    CHECK(core_str_find(hay, core_str_lit("a"), 99) == hay.len && core_str_find((Core_String){0}, core_str_lit("a"), 0) == 0);
     core_arena_reset(&arena);
     Core_StringBuilder sb = core_sb_begin(&arena, 16);
     u8 *original = sb.str;

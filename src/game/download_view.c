@@ -355,8 +355,8 @@ static b32 query_is_stale(const Dl_View *v) {
 
 /* The artist a result is (presumably) by, for the "already in your library" check. */
 static void result_artist(const Dl_View *v, const Dl_Result *r, char *out, u32 cap) {
-    if (v->searched_kind == DL_QUERY_ARTIST) core_cstr_copy(out, cap, v->searched);
-    else if (r->artist[0]) core_cstr_copy(out, cap, r->artist);
+    if (r->artist[0]) core_cstr_copy(out, cap, r->artist);
+    else if (v->searched_kind == DL_QUERY_ARTIST) core_cstr_copy(out, cap, v->searched);
     else dl_clean_channel(r->channel, out, cap);
 }
 

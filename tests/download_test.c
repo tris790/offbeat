@@ -171,6 +171,46 @@ static void test_enrich_parse(void) {
 #undef T_US
 }
 
+static void test_music_api_parse(void) {
+    char id[64];
+    /* artist search: the exact name wins over a more relevant near-match; escapes are decoded */
+    Core_String search = core_str_lit(
+        "{\"x\":1,\"musicResponsiveListItemRenderer\":{\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"UCfirst00000000000000001\"}},"
+        "\"flexColumns\":[{\"text\":{\"runs\":[{\"text\":\"Justice Crew\"}]}}]},"
+        "\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"runs\":[{\"text\":\"JUSTICE\"}]}],"
+        "\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"UCexact00000000000000002\"}}}}");
+    CHECK(game_dl_parse_artist_search(search, "justice", id, sizeof(id)));
+    CHECK_STR(id, "UCexact00000000000000002");
+    CHECK(game_dl_parse_artist_search(search, "zzz", id, sizeof(id)));        /* no exact match: the first artist */
+    CHECK_STR(id, "UCfirst00000000000000001");
+    Core_String amp = core_str_lit(
+        "\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"text\":\"Simon \\u0026 Garfunkel\"}],\"browseId\":\"UCsg\"},"
+        "\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"text\":\"Beyonc\\u00e9\"}],\"browseId\":\"UCbey\"}");
+    CHECK(game_dl_parse_artist_search(amp, "Beyoncé", id, sizeof(id)) && !strcmp(id, "UCbey"));
+    CHECK(game_dl_parse_artist_search(amp, "Simon & Garfunkel", id, sizeof(id)) && !strcmp(id, "UCsg"));
+    CHECK(!game_dl_parse_artist_search(core_str_lit("{\"contents\":[]}"), "x", id, sizeof(id)) && !id[0]);
+    CHECK(!game_dl_parse_artist_search(core_str_lit("\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"text\":\"A\"}],\"browseId\":\"UCbad\\\"\"}"), "A", id, sizeof(id)));
+    char tiny[4];
+    CHECK(!game_dl_parse_artist_search(amp, "x", tiny, sizeof(tiny)));    /* an id that does not fit is not cut */
+
+    /* artist page: the "Top songs" shelf's playlist, never a later carousel's */
+    Core_String page = core_str_lit(
+        "{\"musicShelfRenderer\":{\"title\":{\"runs\":[{\"text\":\"Top songs\",\"navigationEndpoint\":{\"browseEndpoint\":"
+        "{\"browseId\":\"VLOLAK5uy_top-songs_1\"}}}]},\"contents\":[{\"browseId\":\"MPREalbum\"}]},"
+        "\"musicCarouselShelfRenderer\":{\"browseId\":\"VLOLAK5uy_videos\"}}");
+    char list[64];
+    CHECK(game_dl_parse_top_songs(page, list, sizeof(list)));
+    CHECK_STR(list, "OLAK5uy_top-songs_1");
+    CHECK(!game_dl_parse_top_songs(core_str_lit("{\"musicShelfRenderer\":{},\"musicCarouselShelfRenderer\":{\"browseId\":\"VLx\"}}"), list, sizeof(list)));
+    CHECK(!game_dl_parse_top_songs(core_str_lit("{\"browseId\":\"VLx\"}"), list, sizeof(list)));
+
+    char esc[64];
+    game_dl_json_escape("a\"b\\c\n\xC3\xA9", esc, sizeof(esc));
+    CHECK_STR(esc, "a\\\"b\\\\c\\u000a\xC3\xA9");
+    game_dl_json_escape("ab\xC3\xA9", esc, 4);                               /* never splits a UTF-8 sequence */
+    CHECK_STR(esc, "ab");
+}
+
 static void test_persistence(void) {
     Dl_Job a[3] = {0};
     a[0].uid = 7; a[0].state = DL_DONE; memcpy(a[0].vid, "FGBhQbmPwH8", 12);
@@ -255,6 +295,24 @@ static const char *FAKE_YTDLP =
     "rm -f \"$dir/$id.webm.part\"\n"
     "exit 0\n";
 
+static const char *FAKE_CURL =
+    "#!/usr/bin/env bash\n"
+    "# Fake curl: YouTube Music's API knows one artist; everything else has no artist page.\n"
+    "echo \"$*\" >> \"$FAKE_DIR/curl.log\"\n"
+    "args=(\"$@\")\n"
+    "for ((i=0;i<${#args[@]};i++)); do\n"
+    "  [[ \"${args[$i]}\" == -o ]] && out=\"${args[$i+1]}\"\n"
+    "  [[ \"${args[$i]}\" == --data-binary ]] && body=\"${args[$i+1]}\"\n"
+    "done\n"
+    "url=\"${args[${#args[@]}-1]}\"\n"
+    "if [[ \"$url\" == */search* ]]; then\n"
+    "  if [[ \"$body\" == *Brejcha* ]]; then\n"
+    "    printf '%s' '{\"musicResponsiveListItemRenderer\":{\"flexColumns\":[{\"text\":\"Boris Brejcha\"}],\"browseId\":\"UCboris\"}}' > \"$out\"\n"
+    "  else printf '{}' > \"$out\"; fi\n"
+    "elif [[ \"$body\" == *UCboris* ]]; then\n"
+    "  printf '%s' '{\"musicShelfRenderer\":{\"browseId\":\"VLOLAK5uy_boris\"}}' > \"$out\"\n"
+    "else exit 22; fi\n";
+
 static const char *FAKE_FFMPEG =
     "#!/usr/bin/env bash\n"
     "# Fake ffmpeg: log the tags and write the output file (last argument).\n"
@@ -313,6 +371,7 @@ static void test_pipeline(void) {
     setenv("OFFBEAT_DL_FAST", "1", 1);
     snprintf(script, sizeof(script), "%s/yt-dlp", dir);   write_script(script, FAKE_YTDLP);   setenv("OFFBEAT_YTDLP", script, 1);
     snprintf(script, sizeof(script), "%s/ffmpeg", dir);   write_script(script, FAKE_FFMPEG);  setenv("OFFBEAT_FFMPEG", script, 1);
+    snprintf(script, sizeof(script), "%s/curl", dir);     write_script(script, FAKE_CURL);    setenv("OFFBEAT_CURL", script, 1);
 
     Downloads *d = downloads_create(state, work);
     downloads_configure(d, dest, "", 2);
@@ -331,15 +390,27 @@ static void test_pipeline(void) {
     CHECK_STR(r[0].artist, "Fake Artist"); CHECK_STR(r[0].title, "Song 1 (2011 Remaster)"); CHECK(r[0].duration_s == 200);
     CHECK(!downloads_result(d, 5, &r[5]));
 
-    /* artist search: music.youtube.com filter link, 5 results */
+    /* artist search: the artist's own "Top songs" playlist, each song with its channel's artist */
     downloads_search(d, DL_QUERY_ARTIST, "Boris Brejcha");
     CHECK(wait_for(d, search_finished, 0, 10));
     si = downloads_search_info(d);
-    CHECK(si.state == DL_SEARCH_DONE && si.count == 5 && si.kind == DL_QUERY_ARTIST);
+    CHECK(si.state == DL_SEARCH_DONE && si.count == 3 && si.kind == DL_QUERY_ARTIST);
+    CHECK(downloads_result(d, 0, &r[0]) && !strcmp(r[0].artist, "Some Channel"));
     char log[8192];
     read_file("/tmp/offbeat-dl-test/fake/ytdlp.log", log, sizeof(log));
-    CHECK(strstr(log, "music.youtube.com/search?q=Boris+Brejcha&sp=EgWKAQIIAWoKEAoQAxAEEAkQBQ%3D%3D"));
-    CHECK(strstr(log, "--playlist-end 200"));
+    CHECK(strstr(log, "--playlist-end 200 --print") && strstr(log, "youtube.com/playlist?list=OLAK5uy_boris"));
+    CHECK(!strstr(log, "music.youtube.com/search?q=Boris"));
+    read_file("/tmp/offbeat-dl-test/fake/curl.log", log, sizeof(log));
+    CHECK(strstr(log, "\"query\":\"Boris Brejcha\"") && strstr(log, "\"browseId\":\"UCboris\""));
+    CHECK(!platform_file_info("/tmp/offbeat-dl-test/work/.artist.json").exists);
+
+    /* no artist page: YouTube Music's "Songs" filter instead, 5 results */
+    downloads_search(d, DL_QUERY_ARTIST, "Nobody Known");
+    CHECK(wait_for(d, search_finished, 0, 10));
+    si = downloads_search_info(d);
+    CHECK(si.state == DL_SEARCH_DONE && si.count == 5);
+    read_file("/tmp/offbeat-dl-test/fake/ytdlp.log", log, sizeof(log));
+    CHECK(strstr(log, "music.youtube.com/search?q=Nobody+Known&sp=EgWKAQIIAWoKEAoQAxAEEAkQBQ%3D%3D"));
 
     /* no results / failing search surface as FAILED with a message */
     downloads_search(d, DL_QUERY_SONG, "nothing");
@@ -521,6 +592,7 @@ static void test_library(void) {
     setenv("FAKE_DIR", dir, 1);
     snprintf(script, sizeof(script), "%s/yt-dlp", dir);   write_script(script, FAKE_YTDLP);   setenv("OFFBEAT_YTDLP", script, 1);
     snprintf(script, sizeof(script), "%s/ffmpeg", dir);   write_script(script, FAKE_FFMPEG);  setenv("OFFBEAT_FFMPEG", script, 1);
+    snprintf(script, sizeof(script), "%s/curl", dir);     write_script(script, FAKE_CURL);    setenv("OFFBEAT_CURL", script, 1);
 
     /* the library: "Fake Artist" already lives under Rock, with one song */
     char artist_dir[300], have[400];
@@ -640,6 +712,7 @@ static void test_recovery(void) {
     setenv("FAKE_DIR", fake, 1);
     snprintf(script, sizeof(script), "%s/yt-dlp", fake); write_script(script, FAKE_YTDLP); setenv("OFFBEAT_YTDLP", script, 1);
     snprintf(script, sizeof(script), "%s/ffmpeg", fake); write_script(script, FAKE_FFMPEG); setenv("OFFBEAT_FFMPEG", script, 1);
+    snprintf(script, sizeof(script), "%s/curl", fake);   write_script(script, FAKE_CURL);   setenv("OFFBEAT_CURL", script, 1);
 
     Dl_Job jobs[3] = {0};
     for (u32 i = 0; i < 3; i++) {
@@ -751,6 +824,7 @@ int main(void) {
     test_text();
     test_parsers();
     test_enrich_parse();
+    test_music_api_parse();
     test_persistence();
     test_pipeline();
     test_library();

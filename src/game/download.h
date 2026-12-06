@@ -132,7 +132,8 @@ Dl_SearchInfo downloads_search_info(Downloads *d);
 b32           downloads_result(Downloads *d, u32 index, Dl_Result *out);
 
 /* Queue results for download. `artist_hint` (may be 0) names the artist the
-   list was searched for; it is used until yt-dlp reports the real one. Skips
+   list was searched for; results without a known artist use it until yt-dlp
+   reports the real one. Skips
    songs already queued, running, or downloaded. Returns how many were added. */
 u32        downloads_enqueue(Downloads *d, const Dl_Result *results, u32 count, const char *artist_hint);
 
@@ -191,6 +192,13 @@ b32  dl_parse_result_line(const char *line, Dl_Result *out);
 b32  dl_parse_progress_line(const char *line, f32 *fraction);
 /* The lookup line for a YouTube Music hit: sets vid, artist, title, duration. */
 b32  dl_parse_enrich_line(const char *line, Dl_Result *out);
+/* YouTube Music API JSON. An artist search -> the channel id of the artist
+   whose name matches `query` (else the first artist); an artist page -> its
+   "Top songs" playlist id (without the "VL" prefix). */
+b32  game_dl_parse_artist_search(Core_String json, const char *query, char *channel, u32 cap);
+b32  game_dl_parse_top_songs(Core_String json, char *list, u32 cap);
+/* `s` as the inside of a JSON string literal (UTF-8 kept, never split). */
+void game_dl_json_escape(const char *s, char *out, u32 cap);
 /* yt-dlp's metadata line for a job; fills title/artist/album/genre/year/... */
 b32  dl_parse_meta_line(const char *line, Dl_Job *job);
 
