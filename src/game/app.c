@@ -1835,6 +1835,7 @@ static b32 game_panel_filter_input(App *app, const Platform_Input *in) {
         return true;
     }
     if (in->ctrl && in->key_pressed[PLATFORM_KEY_A]) f->select_all = true;
+    if (in->ctrl && in->key_pressed[PLATFORM_KEY_V]) platform_clipboard_request(app->win);
     if (in->key_pressed[PLATFORM_KEY_HOME]) { f->caret = 0; f->select_all = false; }
     if (in->key_pressed[PLATFORM_KEY_END]) { f->caret = f->len; f->select_all = false; }
     if (in->key_pressed[PLATFORM_KEY_LEFT]) {
@@ -1855,7 +1856,10 @@ static b32 game_panel_filter_input(App *app, const Platform_Input *in) {
     }
     u32 from = f->caret, to = f->caret;
     b32 back = in->key_pressed[PLATFORM_KEY_BACKSPACE], del = in->key_pressed[PLATFORM_KEY_DELETE];
-    b32 typing = in->text_len && !in->ctrl && !in->alt;
+    /* a paste arrives frames after Ctrl+V, maybe with Ctrl still held */
+    Core_String typed = in->paste_len ? core_str_n((u8 *)in->paste, in->paste_len)
+                                      : core_str_n((u8 *)in->text, in->text_len);
+    b32 typing = in->paste_len || (in->text_len && !in->ctrl && !in->alt);
     if (f->select_all && (back || del || typing)) { from = 0; to = f->len; f->select_all = false; }
     else if (back) {
         from = game_filter_prev(f, from);
@@ -1870,11 +1874,10 @@ static b32 game_panel_filter_input(App *app, const Platform_Input *in) {
         game_panel_filter_changed(app, scope);
     }
     if (typing) {
-        u32 n = (u32)core_str_prefix_utf8(core_str_n((u8 *)in->text, in->text_len),
-                                        sizeof(f->query) - 1 - f->len).len;
+        u32 n = (u32)core_str_prefix_utf8(typed, sizeof(f->query) - 1 - f->len).len;
         if (n) {
             memmove(f->query + f->caret + n, f->query + f->caret, f->len - f->caret);
-            memcpy(f->query + f->caret, in->text, n);
+            memcpy(f->query + f->caret, typed.str, n);
             f->len += n; f->caret += n;
             game_panel_filter_changed(app, scope);
         }
@@ -2339,10 +2342,12 @@ static void draw_palette(App *app, vec2 win) {
 
     if (app->search_open && app->menu == MENU_NONE) {
         /* keyboard (idle while a context menu floats above) */
-        if (in->text_len) {
-            u32 n = (u32)core_str_prefix_utf8(core_str_n((u8 *)in->text, in->text_len),
-                                                sizeof(app->query) - app->query_len).len;
-            memcpy(app->query + app->query_len, in->text, n);
+        if (in->ctrl && in->key_pressed[PLATFORM_KEY_V]) platform_clipboard_request(app->win);
+        const Core_String typed[2] = { core_str_n((u8 *)in->text, in->text_len),
+                                       core_str_n((u8 *)in->paste, in->paste_len) };
+        for (u32 i = 0; i < CORE_ARRAY_COUNT(typed); i++) {
+            u32 n = (u32)core_str_prefix_utf8(typed[i], sizeof(app->query) - app->query_len).len;
+            memcpy(app->query + app->query_len, typed[i].str, n);
             app->query_len += n;
         }
         if (in->key_pressed[PLATFORM_KEY_BACKSPACE] && app->query_len) {
@@ -2423,7 +2428,7 @@ static void draw_palette(App *app, vec2 win) {
     else ui_text(ui, ui->font, core_str_lit("Search songs, artists and albums"), qx + S(4), qy, S(17) * s, ui_alpha(UI_TEXT_FAINT, vis), UI_ALIGN_LEFT, 0);
     /* caret: solid while typing, blinks when idle */
     f32 blink = fmodf((f32)(app->now - app->search_opened_at), 1.06f) < 0.6f ? 1.0f : 0.25f;
-    if (in->text_len || in->key_pressed[PLATFORM_KEY_BACKSPACE]) app->caret_blink = 0.5f;
+    if (in->text_len || in->paste_len || in->key_pressed[PLATFORM_KEY_BACKSPACE]) app->caret_blink = 0.5f;
     if (app->caret_blink > 0) { app->caret_blink -= ui->dt; blink = 1; }
     f32 cxp = ui_ease(ui, ui_id("pal.caret"), qx + qw + S(2), 30.0f);
     core_draw_rect(r, vec2_make(cxp, qy - S(12) * s), vec2_make(S(1.6f), S(24) * s), ui_alpha(UI_TEXT, vis * blink));
@@ -3330,6 +3335,14 @@ static void handle_shortcuts(App *app, const Platform_Input *in) {
     if (app->search_open || app->menu || app->settings_open || dlv_is_open(app->dlv)) return;
     if (app->lib && game_panel_filter_input(app, in)) return;
 
+    /* Ctrl+V opens search; the clipboard text lands in it a frame or two later */
+    if (in->ctrl && in->key_pressed[PLATFORM_KEY_V]) {
+        open_search(app, true);
+        app->query_len = 0;
+        app->query_hash_done = 0;
+        platform_clipboard_request(app->win);
+        return;
+    }
     /* typing a letter opens search with it (fast path to find anything) */
     if (in->text_len && !in->ctrl && !in->alt && in->text[0] != ' ') {
         open_search(app, true);

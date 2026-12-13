@@ -997,11 +997,14 @@ static void path_tail(Ui *ui, const char *path, f32 px, f32 max_w, char *out, u3
     snprintf(out, cap, "\xE2\x80\xA6%s", path + at);
 }
 
-static void edit_query(Dl_View *v, const Platform_Input *in) {
-    if (in->text_len) {
-        u32 n = (u32)core_str_prefix_utf8(core_str_n((u8 *)in->text, in->text_len),
-                                        sizeof(v->query) - 1 - v->query_len).len;
-        memcpy(v->query + v->query_len, in->text, n);
+static void edit_query(Dl_View *v, const Platform_Input *in, Platform_Window *win) {
+    if (in->ctrl && in->key_pressed[PLATFORM_KEY_V]) platform_clipboard_request(win);
+    const Core_String typed[2] = { core_str_n((u8 *)in->text, in->text_len),
+                                   core_str_n((u8 *)in->paste, in->paste_len) };
+    for (u32 i = 0; i < CORE_ARRAY_COUNT(typed); i++) {
+        if (!typed[i].len) continue;
+        u32 n = (u32)core_str_prefix_utf8(typed[i], sizeof(v->query) - 1 - v->query_len).len;
+        memcpy(v->query + v->query_len, typed[i].str, n);
         v->query_len += n;
         v->query[v->query_len] = 0;
         v->caret_hold = 0.5f;
@@ -1070,7 +1073,7 @@ void dlv_draw(Dl_View *v, Ui *ui, const Dlv_Frame *f, Dlv_Out *out) {
 
     /* ---- keyboard ---- */
     b32 typing_ok = live && tools_ok;
-    if (typing_ok) edit_query(v, in);
+    if (typing_ok) edit_query(v, in, f->win);
     if (live && in->key_pressed[PLATFORM_KEY_TAB]) {
         v->mode = v->mode == DL_QUERY_SONG ? DL_QUERY_ARTIST : DL_QUERY_SONG;
         if (v->query_len && tools_ok) start_search(v, false);

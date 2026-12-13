@@ -59,6 +59,8 @@ struct Platform_Window {
     struct xdg_toplevel  *xdg_toplevel;
 
     struct zxdg_decoration_manager_v1   *decor_manager;
+    struct wl_data_device_manager       *data_manager;
+    struct wl_data_device               *data_device;
     struct zxdg_toplevel_decoration_v1  *toplevel_decor;
 
     /* input devices */
@@ -108,6 +110,21 @@ struct Platform_Window {
 
     u8  text[64];
     u32 text_len;
+
+    /* clipboard: the offer being announced (its mime types follow it), the
+       current selection, and an in-flight non-blocking read of it */
+    struct wl_data_offer *new_offer;
+    u32                   new_offer_mime;
+    struct wl_data_offer *selection;
+    u32                   selection_mime;
+    struct wl_data_offer *dnd_offer;
+    s32 paste_fd;          /* -1 when idle */
+    f64 paste_deadline;
+    u32 paste_read;        /* total bytes received, kept or not */
+    u8  paste_raw[1024];
+    u32 paste_raw_len;
+    u8  paste[sizeof(((Platform_Input *)0)->paste)];
+    u32 paste_len;
 
     /* key repeat */
     s32 repeat_rate;       /* per second, 0 = disabled */
@@ -474,6 +491,142 @@ static const struct wl_pointer_listener pointer_listener = {
     .axis_relative_direction = ptr_axis_rel_dir,
 };
 
+/* ---- clipboard (wl_data_device) ---- */
+
+/* Text mime types in order of preference; bit i of an offer's mask = types[i]. */
+static const char *const platform_clip_types[] = {
+    "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT",
+};
+
+static void platform_offer_mime(void *data, struct wl_data_offer *offer, const char *mime) {
+    Platform_Window *w = data;
+    if (offer != w->new_offer) return;
+    for (u32 i = 0; i < CORE_ARRAY_COUNT(platform_clip_types); i++)
+        if (strcmp(mime, platform_clip_types[i]) == 0) w->new_offer_mime |= 1u << i;
+}
+static void platform_offer_actions(void *d, struct wl_data_offer *o, uint32_t a) { (void)d;(void)o;(void)a; }
+static void platform_offer_action(void *d, struct wl_data_offer *o, uint32_t a) { (void)d;(void)o;(void)a; }
+static const struct wl_data_offer_listener platform_offer_listener = {
+    .offer = platform_offer_mime, .source_actions = platform_offer_actions,
+    .action = platform_offer_action,
+};
+
+static void platform_dd_offer(void *data, struct wl_data_device *dd, struct wl_data_offer *offer) {
+    (void)dd;
+    Platform_Window *w = data;
+    w->new_offer = offer;
+    w->new_offer_mime = 0;
+    wl_data_offer_add_listener(offer, &platform_offer_listener, w);
+}
+static void platform_dd_enter(void *data, struct wl_data_device *dd, uint32_t serial,
+                              struct wl_surface *s, wl_fixed_t x, wl_fixed_t y,
+                              struct wl_data_offer *offer) {
+    (void)dd; (void)serial; (void)s; (void)x; (void)y;
+    Platform_Window *w = data;
+    /* drag-and-drop is not supported: decline and drop the offer on leave */
+    if (w->dnd_offer && w->dnd_offer != offer) wl_data_offer_destroy(w->dnd_offer);
+    w->dnd_offer = offer;
+    if (offer) wl_data_offer_accept(offer, serial, 0);
+    if (offer == w->new_offer) w->new_offer = 0;
+}
+static void platform_dd_leave(void *data, struct wl_data_device *dd) {
+    (void)dd;
+    Platform_Window *w = data;
+    if (w->dnd_offer) wl_data_offer_destroy(w->dnd_offer);
+    w->dnd_offer = 0;
+}
+static void platform_dd_motion(void *d, struct wl_data_device *dd, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+    (void)d; (void)dd; (void)t; (void)x; (void)y;
+}
+static void platform_dd_drop(void *data, struct wl_data_device *dd) { platform_dd_leave(data, dd); }
+static void platform_dd_selection(void *data, struct wl_data_device *dd, struct wl_data_offer *offer) {
+    (void)dd;
+    Platform_Window *w = data;
+    if (w->selection && w->selection != offer) wl_data_offer_destroy(w->selection);
+    w->selection = offer;
+    w->selection_mime = offer && offer == w->new_offer ? w->new_offer_mime : 0;
+    if (offer == w->new_offer) w->new_offer = 0;
+}
+static const struct wl_data_device_listener platform_dd_listener = {
+    .data_offer = platform_dd_offer, .enter = platform_dd_enter, .leave = platform_dd_leave,
+    .motion = platform_dd_motion, .drop = platform_dd_drop, .selection = platform_dd_selection,
+};
+
+static void platform_paste_cancel(Platform_Window *w) {
+    if (w->paste_fd >= 0) close(w->paste_fd);
+    w->paste_fd = -1;
+    w->paste_raw_len = w->paste_read = 0;
+}
+
+/* Raw clipboard bytes -> one line of valid UTF-8: invalid sequences dropped,
+   control characters (newlines, tabs) folded into single spaces, ends trimmed,
+   cut on a codepoint boundary at the output capacity. */
+static void platform_paste_finish(Platform_Window *w) {
+    Core_String raw = core_str_n(w->paste_raw, w->paste_raw_len);
+    u32 n = 0;
+    b32 space = true; /* drops leading spaces and collapses runs */
+    for (u64 at = 0; at < raw.len;) {
+        Core_Utf8Decode d = core_utf8_decode(raw, at);
+        at += d.size;
+        if (d.size == 1 && raw.str[at - 1] >= 0x80) continue; /* invalid byte */
+        u32 cp = d.codepoint;
+        if (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp < 0xA0)) cp = ' ';
+        if (cp == ' ') { if (space) continue; space = true; }
+        else space = false;
+        u8 enc[4];
+        u32 len = core_utf8_encode(enc, cp);
+        if (n + len > sizeof(w->paste)) break;
+        memcpy(w->paste + n, enc, len);
+        n += len;
+    }
+    while (n && w->paste[n - 1] == ' ') n--;
+    w->paste_len = n;
+    if (n) w->any_event = true;
+    platform_paste_cancel(w);
+}
+
+/* Drain the selection pipe without blocking. Gives up on a source that stays
+   silent, and stops reading past a sane size. */
+static void platform_paste_pump(Platform_Window *w) {
+    if (w->paste_fd < 0) return;
+    for (;;) {
+        u8 buf[4096];
+        ssize_t got = read(w->paste_fd, buf, sizeof(buf));
+        if (got > 0) {
+            u32 room = (u32)sizeof(w->paste_raw) - w->paste_raw_len;
+            u32 keep = (u32)got < room ? (u32)got : room;
+            memcpy(w->paste_raw + w->paste_raw_len, buf, keep);
+            w->paste_raw_len += keep;
+            w->paste_read += (u32)got;
+            if (w->paste_read >= (1u << 20)) { platform_paste_finish(w); return; }
+            continue;
+        }
+        if (got == 0) { platform_paste_finish(w); return; }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        platform_paste_cancel(w);
+        return;
+    }
+    if (platform_time_seconds() > w->paste_deadline) {
+        if (w->paste_raw_len) platform_paste_finish(w);
+        else platform_paste_cancel(w);
+    }
+}
+
+void platform_clipboard_request(Platform_Window *w) {
+    if (!w || w->headless || !w->selection || !w->selection_mime) return;
+    platform_paste_cancel(w);
+    u32 type = 0;
+    while (!(w->selection_mime & (1u << type))) type++;
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) return;
+    wl_data_offer_receive(w->selection, platform_clip_types[type], fds[1]);
+    close(fds[1]);
+    wl_display_flush(w->display);
+    w->paste_fd = fds[0];
+    w->paste_deadline = platform_time_seconds() + 2.0;
+}
+
 /* ---- seat ---- */
 
 static void seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
@@ -509,6 +662,9 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
         w->seat = wl_registry_bind(reg, name, &wl_seat_interface,
                                    version < 5 ? version : 5);
         wl_seat_add_listener(w->seat, &seat_listener, w);
+    } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
+        w->data_manager = wl_registry_bind(reg, name, &wl_data_device_manager_interface,
+                                           version < 3 ? version : 3);
     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0) {
         w->decor_manager = wl_registry_bind(reg, name,
                                             &zxdg_decoration_manager_v1_interface, 1);
@@ -611,6 +767,7 @@ Platform_Window *platform_window_open(const char *title, const char *app_id,
     w->flags = flags;
     w->repeat_rate = 25;
     w->repeat_delay_ms = 400;
+    w->paste_fd = -1;
 
     if (flags & PLATFORM_WINDOW_HEADLESS) {
         w->headless = true;
@@ -637,6 +794,11 @@ Platform_Window *platform_window_open(const char *title, const char *app_id,
     wl_registry_add_listener(w->registry, &registry_listener, w);
     wl_display_roundtrip(w->display); /* bind globals */
     wl_display_roundtrip(w->display); /* seat caps     */
+
+    if (w->data_manager && w->seat) {
+        w->data_device = wl_data_device_manager_get_data_device(w->data_manager, w->seat);
+        wl_data_device_add_listener(w->data_device, &platform_dd_listener, w);
+    }
 
     if (!w->compositor || !w->wm_base) {
         fprintf(stderr, "[platform] missing wl_compositor / xdg_wm_base\n");
@@ -705,6 +867,18 @@ void platform_window_close(Platform_Window *w) {
     if (w->cursor_theme) wl_cursor_theme_destroy(w->cursor_theme);
     if (w->toplevel_decor) zxdg_toplevel_decoration_v1_destroy(w->toplevel_decor);
     if (w->decor_manager)  zxdg_decoration_manager_v1_destroy(w->decor_manager);
+    platform_paste_cancel(w);
+    if (w->new_offer && w->new_offer != w->selection && w->new_offer != w->dnd_offer)
+        wl_data_offer_destroy(w->new_offer);
+    if (w->selection) wl_data_offer_destroy(w->selection);
+    if (w->dnd_offer) wl_data_offer_destroy(w->dnd_offer);
+    if (w->data_device) {
+        if (w->data_manager && wl_data_device_manager_get_version(w->data_manager) >= 2)
+            wl_data_device_release(w->data_device);
+        else
+            wl_data_device_destroy(w->data_device);
+    }
+    if (w->data_manager) wl_data_device_manager_destroy(w->data_manager);
     if (w->xkb_state)  xkb_state_unref(w->xkb_state);
     if (w->xkb_keymap) xkb_keymap_unref(w->xkb_keymap);
     if (w->xkb_ctx)    xkb_context_unref(w->xkb_ctx);
@@ -745,6 +919,7 @@ void platform_poll_events(Platform_Window *w, Platform_Input *in) {
         wl_display_dispatch_pending(w->display);
         wl_display_flush(w->display);
         run_key_repeat(w);
+        platform_paste_pump(w);
     }
 
     memset(in, 0, sizeof(*in));
@@ -779,6 +954,12 @@ void platform_poll_events(Platform_Window *w, Platform_Input *in) {
         w->text_len = 0;
     }
 
+    if (w->paste_len) {
+        memcpy(in->paste, w->paste, w->paste_len);
+        in->paste_len = w->paste_len;
+        w->paste_len = 0;
+    }
+
     in->focused = w->keyboard_focused;
     in->any_event = w->any_event;
     w->any_event = false;
@@ -793,10 +974,19 @@ void platform_wait_events(Platform_Window *w, f64 timeout_s) {
     }
     while (wl_display_prepare_read(w->display) != 0)
         wl_display_dispatch_pending(w->display);
+    /* Wake for clipboard data too; bounded so a silent source still times out. */
+    if (w->paste_fd >= 0) {
+        f64 until = w->paste_deadline - platform_time_seconds();
+        if (until < timeout_s) timeout_s = CORE_MAX(until, 0.0);
+    }
     wl_display_flush(w->display);
-    struct pollfd pfd = { .fd = wl_display_get_fd(w->display), .events = POLLIN };
+    struct pollfd pfd[2] = {
+        { .fd = wl_display_get_fd(w->display), .events = POLLIN },
+        { .fd = w->paste_fd, .events = POLLIN },
+    };
     int ms = (int)(timeout_s * 1000.0 + 0.5);
-    if (poll(&pfd, 1, ms) > 0) wl_display_read_events(w->display);
+    if (poll(pfd, w->paste_fd >= 0 ? 2 : 1, ms) > 0 && (pfd[0].revents & POLLIN))
+        wl_display_read_events(w->display);
     else wl_display_cancel_read(w->display);
     wl_display_dispatch_pending(w->display);
 }

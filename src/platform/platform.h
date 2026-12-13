@@ -90,6 +90,12 @@ typedef struct {
     u8  text[64];
     u32 text_len;
 
+    /* clipboard text requested with platform_clipboard_request, delivered on
+       a later frame as one line of valid UTF-8 (control characters become
+       spaces, ends trimmed, cut on a codepoint boundary) */
+    u8  paste[256];
+    u32 paste_len;
+
     /* mouse */
     vec2 mouse_pos;       /* in pixels, top-left origin */
     vec2 mouse_delta;     /* movement since last frame  */
@@ -129,6 +135,11 @@ void platform_poll_events(Platform_Window *win, Platform_Input *out_input);
 /* Block until an input event arrives or `timeout_s` elapses. Used to idle at
    zero CPU when nothing is animating. */
 void platform_wait_events(Platform_Window *win, f64 timeout_s);
+
+/* Start reading the clipboard as text without blocking. The result arrives
+   in a later Platform_Input.paste; nothing arrives when the clipboard holds no
+   text. A new request replaces one still in flight. */
+void platform_clipboard_request(Platform_Window *win);
 
 /* Select the OS cursor. Repeating the current value is a cheap no-op. */
 void platform_window_set_cursor(Platform_Window *win, Platform_Cursor cursor);
